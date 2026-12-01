@@ -11,6 +11,7 @@ import requests
 
 from .constants import DEFAULT_HEADERS
 from .logging_setup import log, log_requests_response
+from .ratelimit import RateLimiter
 
 # googlevideo.com CDN URLs carry the video as a 16-char hex `id` parameter.
 # Inside content.js the URL is JS-escaped ("=" -> \x3d, "&" -> \x26 or &),
@@ -35,7 +36,7 @@ def extract_youtube_id(content: str) -> str | None:
 
 
 async def resolve_video_id(
-    client: httpx.AsyncClient, detail: dict, delay: float
+    client: httpx.AsyncClient, detail: dict, limiter: RateLimiter
 ) -> tuple[str | None, str]:
     """Fetch the first variation's preview content.js and recover the video ID.
 
@@ -49,8 +50,7 @@ async def resolve_video_id(
     if not preview_url:
         return None, "no_preview_url"
 
-    if delay > 0:
-        await asyncio.sleep(delay)
+    await limiter.wait()
     try:
         resp = await client.get(
             preview_url,
@@ -116,8 +116,13 @@ def fetch_transcript_sync(video_id: str) -> dict:
         session.close()
 
 
-async def fetch_transcript(video_id: str, semaphore: asyncio.Semaphore) -> dict:
-    """Run the blocking transcript fetch in a worker thread, bounded by `semaphore`."""
+async def fetch_transcript(video_id: str, semaphore: asyncio.Semaphore, limiter: RateLimiter) -> dict:
+    """Run the blocking transcript fetch in a worker thread.
+
+    `semaphore` caps how many run at once; `limiter` spaces out their starts,
+    since YouTube blocks IPs that request transcripts in quick bursts.
+    """
     async with semaphore:
+        await limiter.wait()
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, fetch_transcript_sync, video_id)

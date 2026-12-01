@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sys
 
 from . import __version__
-from .constants import REGION_CODES, TOPICS
-from .logging_setup import setup_logging
+from .constants import DETAIL_WORKERS, REGION_CODES, TOPICS
+from .logging_setup import log, setup_logging
 from .pipeline import ScrapeConfig, run
+from .rpc import RpcError
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,6 +32,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=None, help="Stop after enumerating this many ads")
     p.add_argument("--no-transcripts", dest="transcripts", action="store_false",
                    help="Skip YouTube transcript fetching")
+    p.add_argument("--workers", type=int, default=DETAIL_WORKERS,
+                   help=f"Ads processed concurrently; --delay still paces each host (default: {DETAIL_WORKERS})")
+    p.add_argument("--transcript-delay", type=float, default=1.0,
+                   help="Minimum gap between transcript fetches, to avoid YouTube IP blocks (default: 1.0)")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
@@ -47,8 +53,16 @@ def main(argv: list[str] | None = None) -> None:
         since=args.since,
         transcripts=args.transcripts,
         limit=args.limit,
+        workers=args.workers,
+        transcript_delay=args.transcript_delay,
     )
-    asyncio.run(run(config))
+    try:
+        asyncio.run(run(config))
+    except RpcError as exc:
+        # Enumeration itself could not proceed (per-ad failures never get here).
+        # The previous output file is left untouched.
+        log.error("Run aborted: %s", exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

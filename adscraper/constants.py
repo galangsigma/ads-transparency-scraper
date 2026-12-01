@@ -38,5 +38,6 @@ DEFAULT_HEADERS = {
 }
 
 MAX_PAGE_SIZE = 100  # API returns empty for sizes > ~110
+DETAIL_WORKERS = 4  # ads in flight at once; the per-host RateLimiter does the pacing
 TRANSCRIPT_CONCURRENCY = 10
 MAX_RETRIES = 3

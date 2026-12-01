@@ -10,6 +10,7 @@ import pytest
 
 from adscraper import youtube
 from adscraper.pipeline import ScrapeConfig, build_search_payload, run
+from adscraper.ratelimit import RateLimiter
 from adscraper.rpc import RpcError, rpc_call
 
 NOW = int(time.time())
@@ -134,8 +135,8 @@ def test_every_outbound_request_is_logged(tmp_path, caplog):
     finally:
         log.propagate = False
     http_lines = [r for r in caplog.records if r.getMessage().startswith("HTTP ")]
-    # 2 search pages + 3 details + 2 geo lookups + 1 content.js
-    assert len(http_lines) == 8
+    # 2 search pages + 3 details + 1 geo lookup (both ads share a targeting list, so it is cached) + 1 content.js
+    assert len(http_lines) == 7
     assert all(hasattr(r, "url") and hasattr(r, "status") for r in http_lines)
 
 
@@ -175,7 +176,7 @@ def test_rpc_call_retries_then_raises_on_rate_limit():
 
     async def go():
         async with httpx.AsyncClient(transport=httpx.MockTransport(always_429)) as client:
-            await rpc_call(client, "https://example.test/rpc/X", {}, backoff_base=0)
+            await rpc_call(client, "https://example.test/rpc/X", {}, RateLimiter(0), backoff_base=0)
 
     with pytest.raises(RpcError):
         asyncio.run(go())
@@ -191,6 +192,6 @@ def test_rpc_call_treats_captcha_redirect_as_rate_limit():
     async def go():
         transport = httpx.MockTransport(lambda request: next(responses))
         async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
-            return await rpc_call(client, "https://example.test/rpc/X", {}, backoff_base=0)
+            return await rpc_call(client, "https://example.test/rpc/X", {}, RateLimiter(0), backoff_base=0)
 
     assert asyncio.run(go()) == {"1": []}

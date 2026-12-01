@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -14,6 +14,7 @@ from . import youtube
 from .constants import (
     AD_FORMATS,
     DETAIL_ENDPOINT,
+    DETAIL_WORKERS,
     GEO_ENDPOINT,
     MAX_PAGE_SIZE,
     REGION_CODES,
@@ -31,6 +32,7 @@ from .parsing import (
     parse_timestamp,
     source_url,
 )
+from .ratelimit import RateLimiter
 from .rpc import RpcError, rpc_call
 
 VIDEO_FORMAT = 3
@@ -56,6 +58,19 @@ class ScrapeConfig:
     since: str | None = None
     transcripts: bool = True
     limit: int | None = None
+    workers: int = DETAIL_WORKERS
+    transcript_delay: float = 1.0
+
+
+@dataclass
+class Session:
+    """Everything the workers share during one run."""
+
+    client: httpx.AsyncClient
+    rpc: RateLimiter      # adstransparency.google.com
+    cdn: RateLimiter      # displayads-formats.googleusercontent.com (content.js)
+    youtube: RateLimiter  # transcript requests
+    geo_cache: dict = field(default_factory=dict)
 
 
 def build_search_payload(region_code: int, topic: str, token: str | None = None) -> dict:
@@ -81,7 +96,7 @@ async def enumerate_ads(
     client: httpx.AsyncClient,
     region: str,
     topic: str,
-    delay: float,
+    limiter: RateLimiter,
     cutoff_ts: float = 0,
     limit: int | None = None,
 ) -> list[dict]:
@@ -100,9 +115,7 @@ async def enumerate_ads(
     token = None
     page = 0
     while True:
-        data = await rpc_call(
-            client, SEARCH_ENDPOINT, build_search_payload(region_code, topic, token), delay=delay
-        )
+        data = await rpc_call(client, SEARCH_ENDPOINT, build_search_payload(region_code, topic, token), limiter)
         batch = data.get("1", [])
         ads.extend(batch)
         page += 1
@@ -120,40 +133,55 @@ async def enumerate_ads(
     return ads[:limit] if limit else ads
 
 
-async def fetch_ad_detail(
-    client: httpx.AsyncClient, advertiser_id: str, creative_id: str, delay: float
-) -> dict:
+async def fetch_ad_detail(s: Session, advertiser_id: str, creative_id: str) -> dict:
     payload = {"1": advertiser_id, "2": creative_id, "5": {"1": 2, "2": 0, "3": 1920}}
-    data = await rpc_call(client, DETAIL_ENDPOINT, payload, delay=delay)
+    data = await rpc_call(s.client, DETAIL_ENDPOINT, payload, s.rpc)
     return data.get("1", {})
 
 
-async def resolve_postcodes(client: httpx.AsyncClient, criterion_ids: list, delay: float) -> list[str]:
-    """Resolve geo criterion IDs (e.g. 9072229) to names (e.g. "2321") in one batch call."""
-    if not criterion_ids:
-        return []
-    data = await rpc_call(
-        client, GEO_ENDPOINT, {"5": [int(c) for c in criterion_ids]}, param_name="__ar", delay=delay
-    )
+async def _lookup_geo(s: Session, criterion_ids: list) -> list[str]:
+    data = await rpc_call(s.client, GEO_ENDPOINT, {"5": [int(c) for c in criterion_ids]}, s.rpc, param_name="__ar")
     return [loc["2"] for loc in data.get("1", []) if "2" in loc]
 
 
-async def build_record(client: httpx.AsyncClient, ad: dict, delay: float) -> dict:
+async def resolve_postcodes(s: Session, criterion_ids: list) -> list[str]:
+    """Resolve geo criterion IDs (e.g. 9072229) to names (e.g. "2321") in one batch call.
+
+    Ads from one advertiser usually share the exact same targeting list, so
+    lookups are cached per list, and workers asking for the same list at the
+    same time share one in-flight request. A failed lookup is evicted so a
+    later ad can retry it.
+    """
+    if not criterion_ids:
+        return []
+    key = tuple(criterion_ids)
+    task = s.geo_cache.get(key)
+    if task is None:
+        task = asyncio.ensure_future(_lookup_geo(s, criterion_ids))
+        s.geo_cache[key] = task
+    try:
+        return list(await asyncio.shield(task))
+    except PER_AD_ERRORS:
+        s.geo_cache.pop(key, None)
+        raise
+
+
+async def build_record(s: Session, ad: dict) -> dict:
     """Fetch everything for one ad except its transcript."""
     advertiser_id = ad.get("1", "")
     creative_id = ad.get("2", "")
     format_code = ad.get("4", 0)
 
-    detail = await fetch_ad_detail(client, advertiser_id, creative_id, delay)
+    detail = await fetch_ad_detail(s, advertiser_id, creative_id)
     first_shown = parse_timestamp(detail.get("3", {}))
     last_shown = parse_timestamp(detail.get("4", {}))
     targeting, geo_included, geo_excluded = parse_targeting(detail)
-    targeting["targeting_postcodes_included"] = await resolve_postcodes(client, geo_included, delay)
-    targeting["targeting_postcodes_excluded"] = await resolve_postcodes(client, geo_excluded, delay)
+    targeting["targeting_postcodes_included"] = await resolve_postcodes(s, geo_included)
+    targeting["targeting_postcodes_excluded"] = await resolve_postcodes(s, geo_excluded)
 
     video_id, method = None, "not_video"
     if format_code == VIDEO_FORMAT:
-        video_id, method = await youtube.resolve_video_id(client, detail, delay)
+        video_id, method = await youtube.resolve_video_id(s.client, detail, s.cdn)
 
     return {
         "source_url": source_url(advertiser_id, creative_id),
@@ -178,9 +206,11 @@ async def build_record(client: httpx.AsyncClient, ad: dict, delay: float) -> dic
 async def run(config: ScrapeConfig, client: httpx.AsyncClient | None = None) -> dict:
     """Run a full scrape and return run statistics.
 
-    Ad details are fetched sequentially (to respect --delay), while transcripts
-    are fetched concurrently in the background and each record is written as
-    soon as its transcript arrives.
+    A pool of `config.workers` workers processes ads concurrently. Pacing is
+    done by one RateLimiter per host, not by the workers, so requests to each
+    host stay at least `--delay` apart however many ads are in flight.
+    Transcripts run in the background and each record is written as soon as
+    it is complete.
     """
     started = time.monotonic()
     # Records that failed last time are dropped so those ads get retried.
@@ -192,35 +222,44 @@ async def run(config: ScrapeConfig, client: httpx.AsyncClient | None = None) -> 
     if owns_client:
         client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), follow_redirects=True)
     client.event_hooks["response"].append(log_response)
+    s = Session(
+        client=client,
+        rpc=RateLimiter(config.delay),
+        cdn=RateLimiter(config.delay),
+        youtube=RateLimiter(config.transcript_delay),
+    )
 
     now = datetime.now(timezone.utc)
     cutoff_ts = (now - timedelta(days=config.days)).timestamp()
 
     try:
         raw_ads = await enumerate_ads(
-            client, config.region, config.topic, config.delay, cutoff_ts=cutoff_ts, limit=config.limit
+            client, config.region, config.topic, s.rpc, cutoff_ts=cutoff_ts, limit=config.limit
         )
         in_window = filter_by_date(raw_ads, config.days, now=now)
         new_ads = [ad for ad in in_window if ad.get("2", "") not in seen_ids]
         stats.update(enumerated=len(raw_ads), in_window=len(in_window), new=len(new_ads))
         if seen_ids:
             log.info("Incremental: %d new, %d already seen", len(new_ads), len(in_window) - len(new_ads))
+        del raw_ads, in_window
 
         with IncrementalJsonWriter(config.output) as writer:
             for item in previous:
                 writer.write_item(item)
-            await _process_ads(client, config, new_ads, writer, stats)
+            del previous
+            await _process_ads(s, config, new_ads, writer, stats)
     finally:
         if owns_client:
             await client.aclose()
 
+    stats["geo_lookups"] = len(s.geo_cache)
     stats["seconds"] = round(time.monotonic() - started, 1)
     log.info("Done: %s -> %s", stats, config.output)
     return stats
 
 
 async def _process_ads(
-    client: httpx.AsyncClient,
+    s: Session,
     config: ScrapeConfig,
     new_ads: list[dict],
     writer: IncrementalJsonWriter,
@@ -228,16 +267,19 @@ async def _process_ads(
 ) -> None:
     semaphore = asyncio.Semaphore(TRANSCRIPT_CONCURRENCY)
     pending: list[asyncio.Future] = []
+    # One iterator shared by all workers. next() never awaits, so each ad is
+    # handed to exactly one worker without any locking.
+    queue = iter(new_ads)
 
     async def finish_with_transcript(record: dict) -> None:
-        record.update(await youtube.fetch_transcript(record["video_id"], semaphore))
+        record.update(await youtube.fetch_transcript(record["video_id"], semaphore, s.youtube))
         writer.write_item(record)
 
-    try:
-        for i, ad in enumerate(new_ads, 1):
+    async def worker() -> None:
+        for ad in queue:
             creative_id = ad.get("2", "")
             try:
-                record = await build_record(client, ad, config.delay)
+                record = await build_record(s, ad)
             except PER_AD_ERRORS as exc:
                 stats["failed"] += 1
                 log.error("Failed to process %s: %s", creative_id, exc, exc_info=True)
@@ -251,14 +293,20 @@ async def _process_ads(
                 continue
 
             stats["processed"] += 1
-            log.info("Processed %d/%d: %s (%s)", i, len(new_ads), creative_id, record["video_id_method"])
+            log.info(
+                "Processed %d/%d: %s (%s)",
+                stats["processed"] + stats["failed"], len(new_ads), creative_id, record["video_id_method"],
+            )
             if record["video_id"] and config.transcripts:
                 pending.append(asyncio.ensure_future(finish_with_transcript(record)))
             else:
                 writer.write_item(record)
 
+    workers = [asyncio.ensure_future(worker()) for _ in range(max(1, config.workers))]
+    try:
+        await asyncio.gather(*workers)
         await asyncio.gather(*pending)
     except BaseException:
-        for task in pending:
+        for task in workers + pending:
             task.cancel()
         raise
