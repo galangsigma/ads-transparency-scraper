@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adscraper"
+description = "Scrape the Google Ads Transparency Center and fetch YouTube transcripts of video ads"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+    "httpx>=0.27.0",
+    "youtube-transcript-api>=1.0.0",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "ruff>=0.4"]
+
+[project.scripts]
+adscraper = "adscraper.cli:main"
+
+[tool.setuptools]
+packages = ["adscraper"]
+
+[tool.setuptools.dynamic]
+version = { attr = "adscraper.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py38"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["UP006", "UP007", "UP035"]
