@@ -25,6 +25,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--delay", type=float, default=0.5, help="Delay between requests in seconds (default: 0.5)")
     p.add_argument("--since", default=None,
                    help="Previous output file; its ads are skipped and carried into the new output")
+    p.add_argument("--browser", default="none", choices=["none", "playwright"],
+                   help="Kept for interface compatibility; no browser is launched, all calls are plain HTTP")
     p.add_argument("--limit", type=int, default=None, help="Stop after enumerating this many ads")
     p.add_argument("--no-transcripts", dest="transcripts", action="store_false",
                    help="Skip YouTube transcript fetching")

@@ -39,7 +39,7 @@ async def rpc_call(
             await asyncio.sleep(delay)
         wait = backoff_base ** attempt
         try:
-            resp = await client.post(url, content=encoded, headers=DEFAULT_HEADERS)
+            resp = await client.post(url, content=encoded, headers=DEFAULT_HEADERS, follow_redirects=False)
         except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
             log.warning("%s failed (attempt %d/%d): %s", name, attempt, MAX_RETRIES, exc)
             if attempt == MAX_RETRIES:
@@ -47,12 +47,18 @@ async def rpc_call(
             await asyncio.sleep(wait)
             continue
 
-        log.debug("HTTP %s %s", resp.status_code, name, extra={"url": url, "status": resp.status_code})
-        if resp.status_code in RETRYABLE_STATUS:
-            log.warning("%s rate limited (%s), backing off %.1fs", name, resp.status_code, wait)
+        # Heavy traffic gets redirected to Google's CAPTCHA page ("/sorry/"):
+        # treat it like a 429 and back off, never try to solve it.
+        captcha = resp.is_redirect and "/sorry/" in resp.headers.get("location", "")
+        if resp.status_code in RETRYABLE_STATUS or captcha:
+            reason = "CAPTCHA redirect" if captcha else resp.status_code
+            log.warning("%s rate limited (%s), backing off %.1fs", name, reason, wait)
             await asyncio.sleep(wait)
             continue
         resp.raise_for_status()
         return resp.json()
 
-    raise RpcError(f"{name} still rate limited after {MAX_RETRIES} attempts")
+    raise RpcError(
+        f"{name} still rate limited after {MAX_RETRIES} attempts; "
+        "increase --delay or wait before re-running (completed ads are kept via --since)"
+    )

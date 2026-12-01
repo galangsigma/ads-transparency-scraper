@@ -7,9 +7,10 @@ import base64
 import re
 
 import httpx
+import requests
 
 from .constants import DEFAULT_HEADERS
-from .logging_setup import log
+from .logging_setup import log, log_requests_response
 
 # googlevideo.com CDN URLs carry the video as a 16-char hex `id` parameter.
 # Inside content.js the URL is JS-escaped ("=" -> \x3d, "&" -> \x26 or &),
@@ -80,8 +81,10 @@ def fetch_transcript_sync(video_id: str) -> dict:
     def _error(code: str) -> dict:
         return {**EMPTY_TRANSCRIPT, "transcript_error": code}
 
+    session = requests.Session()
+    session.hooks["response"].append(log_requests_response)
     try:
-        transcript_list = YouTubeTranscriptApi().list(video_id)
+        transcript_list = YouTubeTranscriptApi(http_client=session).list(video_id)
         try:
             chosen = transcript_list.find_transcript(["en", "en-AU", "en-US", "id"])
         except NoTranscriptFound:
@@ -109,6 +112,8 @@ def fetch_transcript_sync(video_id: str) -> dict:
         return _error("ip_blocked")
     except CouldNotRetrieveTranscript as exc:
         return _error(type(exc).__name__)
+    finally:
+        session.close()
 
 
 async def fetch_transcript(video_id: str, semaphore: asyncio.Semaphore) -> dict:

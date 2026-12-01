@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -19,7 +20,7 @@ from .constants import (
     SEARCH_ENDPOINT,
     TRANSCRIPT_CONCURRENCY,
 )
-from .logging_setup import log
+from .logging_setup import log, log_response
 from .output import IncrementalJsonWriter, load_previous
 from .parsing import (
     compute_ran_for_days,
@@ -72,10 +73,25 @@ def build_search_payload(region_code: int, topic: str, token: str | None = None)
     return payload
 
 
+def last_shown_ts(ad: dict) -> int:
+    return int(ad.get("7", {}).get("1", 0))
+
+
 async def enumerate_ads(
-    client: httpx.AsyncClient, region: str, topic: str, delay: float, limit: int | None = None
+    client: httpx.AsyncClient,
+    region: str,
+    topic: str,
+    delay: float,
+    cutoff_ts: float = 0,
+    limit: int | None = None,
 ) -> list[dict]:
-    """Page through SearchCreatives using the continuation token in field "4"."""
+    """Page through SearchCreatives until the results fall outside the date window.
+
+    The cursor goes out in request field "4" and comes back in response
+    field "2" (response field "3" is the total match count across all time).
+    Results are sorted by last_shown, newest first, so once a page ends with
+    an ad older than `cutoff_ts`, every later page is older too and paging stops.
+    """
     region_code = REGION_CODES.get(region.upper())
     if region_code is None:
         raise ValueError(f"Unknown region {region!r}. Supported: {', '.join(REGION_CODES)}")
@@ -90,9 +106,16 @@ async def enumerate_ads(
         batch = data.get("1", [])
         ads.extend(batch)
         page += 1
-        token = data.get("4")
-        log.info("Enumerated page %d: %d ads (total %d)", page, len(batch), len(ads))
-        if not batch or not token or (limit and len(ads) >= limit):
+        token = data.get("2")
+        log.info(
+            "Enumerated page %d: %d ads (total %d of %s matches)", page, len(batch), len(ads), data.get("3", "?")
+        )
+        if not batch or not token:
+            break
+        if last_shown_ts(batch[-1]) < cutoff_ts:
+            log.info("Page %d reaches past the date window; stopping pagination", page)
+            break
+        if limit and len(ads) >= limit:
             break
     return ads[:limit] if limit else ads
 
@@ -168,10 +191,16 @@ async def run(config: ScrapeConfig, client: httpx.AsyncClient | None = None) -> 
     owns_client = client is None
     if owns_client:
         client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), follow_redirects=True)
+    client.event_hooks["response"].append(log_response)
+
+    now = datetime.now(timezone.utc)
+    cutoff_ts = (now - timedelta(days=config.days)).timestamp()
 
     try:
-        raw_ads = await enumerate_ads(client, config.region, config.topic, config.delay, config.limit)
-        in_window = filter_by_date(raw_ads, config.days)
+        raw_ads = await enumerate_ads(
+            client, config.region, config.topic, config.delay, cutoff_ts=cutoff_ts, limit=config.limit
+        )
+        in_window = filter_by_date(raw_ads, config.days, now=now)
         new_ads = [ad for ad in in_window if ad.get("2", "") not in seen_ids]
         stats.update(enumerated=len(raw_ads), in_window=len(in_window), new=len(new_ads))
         if seen_ids:

@@ -37,11 +37,24 @@ flowchart LR
 
 | Endpoint | Purpose |
 |---|---|
-| `SearchService/SearchCreatives` | List ads. Pages are linked by a continuation token in field `"4"`, up to 100 items per page. |
+| `SearchService/SearchCreatives` | List ads, up to 100 per page, newest `last_shown` first. |
 | `LookupService/GetCreativeById` | Full detail for one ad: dates, spend, impressions, targeting, variations. |
 | `GeoTargetService/GetLocationDataByCriterionIds` | Resolve geo criterion IDs (e.g. `9072229`) to names (e.g. `"2321"`). |
 
-The search payload filters on region (`"3"."8"`, a Google geo criterion ID) and, for `--topic political`, on Google's verified election-ads flag (`"3"."12"`). The API has no reliable server-side date filter for political ads, so `--days` is applied client-side on each ad's `last_shown` timestamp.
+### Enumeration and pagination
+
+The search payload filters on region (`"3"."8"`, a Google geo criterion ID) and, for `--topic political`, on Google's verified election-ads flag (`"3"."12"`). Field `"6"` asks for results sorted by recency.
+
+Each response looks like `{"1": [ads...], "2": "<cursor>", "3": "<total matches>"}`. The cursor comes back in field **`"2"`** and is sent back in request field **`"4"`** to get the next page. Field `"3"` is the total number of matching ads across *all time* (about 60,000 for AU political ads), so the scraper must never page to the end.
+
+The API has no reliable server-side date filter for political ads, but results are sorted by `last_shown`, newest first (I checked this on every page of the live runs below). So the scraper:
+
+1. keeps requesting pages while the last ad on the page is still inside the `--days` window, and
+2. stops at the first page that reaches past the window, then applies the exact `last_shown >= now - days` filter client-side.
+
+`last_shown` is used rather than `first_shown` because an ad that started earlier but was still shown during the window was active in it.
+
+**In plain English:** the Transparency Center website is a shop window, and behind it is a stockroom clerk who hands over ads 100 at a time, newest first, each time with a numbered ticket for "the next 100". The scraper skips the window and talks to the clerk directly. It keeps handing the ticket back until the ads it receives are older than the period you asked about, then stops, because everything after that is older still.
 
 ## Usage
 
@@ -59,10 +72,18 @@ adscraper [--region {AU,CA,GB,ID,NZ,US}] [--topic {political,all}] [--days N]
 | `--output` | `ads.json` | Output JSON array |
 | `--delay` | `0.5` | Pause before each request, in seconds |
 | `--since` | – | Previous output; already-seen ads are skipped and carried over (may equal `--output`) |
+| `--browser` | `none` | Accepted for interface compatibility (`playwright`); no browser is ever launched |
 | `--limit` | – | Stop enumerating after N ads (handy for quick checks) |
 | `--no-transcripts` | – | Skip YouTube transcript fetching |
 
 `python -m adscraper` and `python scraper.py` work as well.
+
+### How `--since` works
+
+1. Read the previous file and keep every complete record. A file cut off mid-write by a killed run is fine: records up to the damage are kept, and the rest are scraped again.
+2. Drop records that have an `error` field, so those ads are retried.
+3. The remaining `creative_id`s are the "seen" set. Ads in the window whose `creative_id` is in that set are skipped.
+4. The new output is **previous records + newly scraped ads**, whether `--output` is the same file or a different one. It is written to `<output>.tmp` and renamed only when the run completes, so re-running at any time is safe.
 
 Daily incremental run (cron):
 
@@ -104,18 +125,48 @@ A JSON array with one object per ad. See [`examples/sample_output.json`](example
 
 `video_id_method` is one of `cdn_hex_decode`, `failed` (the ad's video is not hosted on YouTube), `no_variations`, `no_preview_url` or `not_video`. If transcript fetching fails, the record gets a `transcript_error` field such as `ip_blocked` or `transcripts_disabled`. If processing an ad fails entirely, the record holds an `error` field instead of being dropped.
 
-## Results (AU political ads, 33-day window, May 2026)
+## Results
+
+**Enumeration, live run on 1 Dec 2026** (AU, political, `--delay 0.5`):
+
+| `--days` | Pages fetched | Ads in window | Duplicates | Sorted newest-first | Time |
+|---|---|---|---|---|---|
+| 3 | 3 | 248 | 0 | yes | 3 s |
+| 7 | 36 | 3,523 | 0 | yes | 32 s |
+
+AU political ad volume was very high at that time, more than ten times the May 2026 level. After about 40 pages in quick succession, Google started redirecting requests to its CAPTCHA page. The scraper treats that like a 429: it backs off, and if the block persists it fails clearly instead of returning an empty result. It never tries to solve the CAPTCHA. For large windows, use a bigger `--delay` and split the work across `--since` runs.
+
+**Full pipeline, May 2026** (first page of 100 ads, from an earlier version):
 
 | Metric | Value |
 |---|---|
-| Ads collected | 100 (89 video, 9 text, 2 image) |
-| Processing failures | 0 |
+| Ads processed | 100 (89 video, 9 text, 2 image), 0 failures |
 | YouTube IDs recovered | 75 / 89 video ads (84%) |
 | Not recoverable | 14, uploaded directly to Google Ads rather than YouTube |
-| Run time | about 5.5 min with `--delay 0.5` |
-| Peak memory | about 55 MB |
+| Run time | about 5.5 min with `--delay 0.5` (about 3–4 requests per ad) |
+| Peak memory | about 55 MB RSS |
 
-**Known limitation:** YouTube rate-limits transcript requests per IP. In that run every transcript request came back `ip_blocked`. The video IDs are correct, and a later `--since` run, or a larger `--delay`, picks the transcripts up.
+At about 3.3 s per ad, 200–400 ads take roughly 11–22 minutes at `--delay 0.5`. Ad details are fetched sequentially on purpose to respect `--delay`, while transcripts run in parallel.
+
+### Failed ads
+
+- **No YouTube ID (14/89):** the ad's video is uploaded directly to Google Ads, so its `content.js` has no `googlevideo.com` URL. The record keeps `video_id_method: "failed"`.
+- **Transcripts `ip_blocked`:** YouTube rate-limits transcript requests per IP. In the May run every transcript request was blocked. The IDs are correct, and the transcripts are picked up by a later run from a different IP or with a larger `--delay`.
+- **Anything else** (HTTP error, malformed response) is written as a record with an `error` field, never dropped silently, and retried on the next `--since` run.
+
+### Memory
+
+There is no browser process. A single `httpx.AsyncClient` is reused for every request. Records are streamed to disk one at a time and never held as a full list. Each `content.js` body is discarded once its video ID is extracted. Only the lightweight listing entries for the current window stay in memory.
+
+Measure with `/usr/bin/time -v adscraper ... 2>&1 | grep "Maximum resident"`.
+
+### Logging
+
+Every outbound request (Ads Transparency RPC, `content.js`, and the YouTube transcript calls made through a hooked `requests.Session`) is logged to stderr as a JSON line with `timestamp`, `url` and `status`, ready for Bugsink or any log aggregator.
+
+### Running on a headless VPS
+
+Python 3.8+ and `pip install .`. That's all: no browser, no display, no X11, no system packages.
 
 ## Project structure
 

@@ -43,14 +43,33 @@ class IncrementalJsonWriter:
 
 
 def load_previous(path: str | None) -> list[dict]:
-    """Load the records of a previous run (for --since). Missing file -> []."""
+    """Load the records of a previous run (for --since). Missing file -> [].
+
+    Tolerates a truncated file (e.g. a run killed mid-write): every complete
+    record before the damage is kept, so those ads are not scraped again.
+    """
     if not path or not os.path.exists(path):
         return []
-    try:
-        with open(path, encoding="utf-8") as f:
-            items = json.load(f)
-    except json.JSONDecodeError as exc:
-        log.error("Could not parse --since file %s: %s", path, exc)
-        return []
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+
+    decoder = json.JSONDecoder()
+    items: list[dict] = []
+    pos = text.find("[")
+    if pos == -1:
+        raise ValueError(f"--since file {path} is not a JSON array")
+    pos += 1
+    while True:
+        while pos < len(text) and text[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= len(text) or text[pos] == "]":
+            break
+        try:
+            item, pos = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            log.warning("--since file %s is truncated; kept %d complete records", path, len(items))
+            break
+        items.append(item)
+
     log.info("Loaded %d records from %s", len(items), path)
     return items
