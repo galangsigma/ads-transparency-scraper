@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 
 from . import __version__
+from .bigquery import run_bigquery
 from .constants import DETAIL_WORKERS, REGION_CODES, TOPICS
 from .logging_setup import log, setup_logging
 from .pipeline import ScrapeConfig, run
@@ -36,6 +38,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"Ads processed concurrently; --delay still paces each host (default: {DETAIL_WORKERS})")
     p.add_argument("--transcript-delay", type=float, default=1.0,
                    help="Minimum gap between transcript fetches, to avoid YouTube IP blocks (default: 1.0)")
+    p.add_argument("--source", default="rpc", choices=["rpc", "bigquery"],
+                   help="'rpc' = live Transparency Center API (default), 'bigquery' = Google's public "
+                        "political-ads dataset (no CAPTCHA, no video IDs/transcripts)")
+    p.add_argument("--bq-project", default=os.environ.get("GOOGLE_CLOUD_PROJECT"),
+                   help="Google Cloud project billed for the BigQuery query (default: $GOOGLE_CLOUD_PROJECT)")
+    p.add_argument("--bq-max-gb", type=float, default=5.0,
+                   help="Refuse BigQuery queries that would scan more than this many GB (default: 5)")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
@@ -56,6 +65,13 @@ def main(argv: list[str] | None = None) -> None:
         workers=args.workers,
         transcript_delay=args.transcript_delay,
     )
+    if args.source == "bigquery":
+        if args.topic != "political":
+            sys.exit("error: the BigQuery dataset only contains political ads (--topic political)")
+        if not args.bq_project:
+            sys.exit("error: --source bigquery needs --bq-project or $GOOGLE_CLOUD_PROJECT")
+        run_bigquery(config, args.bq_project, args.bq_max_gb)
+        return
     try:
         asyncio.run(run(config))
     except RpcError as exc:

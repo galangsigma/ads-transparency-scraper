@@ -9,14 +9,19 @@ It needs **no headless browser**: the Transparency Center is a single-page app t
 ```bash
 pip install -e .
 adscraper --region AU --days 33 --output ads.json
+
+# Or from Google's public BigQuery dataset: no scraping, no CAPTCHA, no transcripts
+pip install -e ".[bigquery]"
+adscraper --source bigquery --bq-project YOUR_GCP_PROJECT --days 33 --output ads.json
 ```
 
 ## Highlights
 
+- **Two data sources, one output format.** `--source rpc` (default) calls the live site and recovers YouTube videos and transcripts. `--source bigquery` reads Google's official public dataset instead, so it always works even when the site answers with a CAPTCHA. See [Choosing a source](#choosing-a-source).
 - **API reverse engineering.** I found the three RPC endpoints the SPA uses by watching its network traffic, then rebuilt the request payloads by hand.
 - **Full postcode lists.** The UI shows "6162 and 4 others". The scraper resolves the underlying geo criterion IDs in a single batch call, so you get every targeted postcode.
 - **Video ID recovery.** Each video ad's preview script contains a `googlevideo.com` CDN URL with a 16-character hex `id`. That hex string is the raw 8 bytes of the YouTube ID, and URL-safe base64 turns it back into the 11-character ID.
-- **Async pipeline.** Ad details are fetched one after another, respecting `--delay`. Transcripts are fetched concurrently in worker threads, at most 10 at a time.
+- **Concurrent but polite.** A pool of `--workers` processes ads in parallel, while one rate limiter per host keeps requests to each host at least `--delay` apart. A 429 or CAPTCHA redirect slows the whole host down, not just one worker. Transcripts run in the background with their own, slower limiter.
 - **Incremental runs.** `--since previous.json` skips ads that were already scraped, carries their records into the new output, and retries ads that failed last time.
 - **Crash-safe output.** Records are streamed to `<output>.tmp` and atomically renamed only when the run finishes cleanly.
 - **Structured JSON logs** on stderr, ready for any log aggregator.
@@ -59,9 +64,10 @@ The API has no reliable server-side date filter for political ads, but results a
 ## Usage
 
 ```
-adscraper [--region {AU,CA,GB,ID,NZ,US}] [--topic {political,all}] [--days N]
-          [--output FILE] [--delay SECONDS] [--since FILE] [--limit N]
-          [--no-transcripts] [--log-level LEVEL]
+adscraper [--source {rpc,bigquery}] [--region {AU,CA,GB,ID,NZ,US}] [--topic {political,all}]
+          [--days N] [--output FILE] [--delay SECONDS] [--since FILE] [--limit N]
+          [--workers N] [--transcript-delay SECONDS] [--no-transcripts]
+          [--bq-project PROJECT] [--bq-max-gb GB] [--log-level LEVEL]
 ```
 
 | Flag | Default | Description |
@@ -75,8 +81,29 @@ adscraper [--region {AU,CA,GB,ID,NZ,US}] [--topic {political,all}] [--days N]
 | `--browser` | `none` | Accepted for interface compatibility (`playwright`); no browser is ever launched |
 | `--limit` | – | Stop enumerating after N ads (handy for quick checks) |
 | `--no-transcripts` | – | Skip YouTube transcript fetching |
+| `--workers` | `4` | Ads processed concurrently (`--delay` still paces each host) |
+| `--transcript-delay` | `1.0` | Minimum gap between YouTube transcript requests |
+| `--source` | `rpc` | `rpc` = live site; `bigquery` = Google's public dataset (political ads only) |
+| `--bq-project` | `$GOOGLE_CLOUD_PROJECT` | Google Cloud project that runs the BigQuery query |
+| `--bq-max-gb` | `5` | Refuse a BigQuery query that would scan more than this; one run scans about 2.3 GB |
 
 `python -m adscraper` and `python scraper.py` work as well.
+
+### Choosing a source
+
+| | `--source rpc` | `--source bigquery` |
+|---|---|---|
+| Data | live, from the Transparency Center itself | Google's public dataset [`bigquery-public-data.google_political_ads`](https://console.cloud.google.com/marketplace/product/google/political-ads), refreshed daily |
+| Ads covered | political or all topics | political only |
+| YouTube video ID and transcript | yes | no (not in the dataset) |
+| Variations count, excluded age/gender | yes | no |
+| Postcodes, age, gender, spend, impressions | yes | yes |
+| Can be CAPTCHA-blocked | yes, for large windows | no |
+| Needs | nothing | a Google Cloud project (the queries fit in the free 1 TB/month tier) |
+
+Both write the same JSON fields, so downstream code does not care which one ran; BigQuery records also carry `"data_source": "bigquery"`. A practical pattern is BigQuery for the full list and coverage numbers, and `rpc` with `--since` for the video ads whose transcripts you need.
+
+Authenticate once with `gcloud auth application-default login`.
 
 ### How `--since` works
 
@@ -127,14 +154,27 @@ A JSON array with one object per ad. See [`examples/sample_output.json`](example
 
 ## Results
 
-**Enumeration, live run on 1 Dec 2026** (AU, political, `--delay 0.5`):
+**BigQuery source, live run on 2 Dec 2026** (AU, political, `--days 33`):
+
+| Metric | Value |
+|---|---|
+| Ads in window | 7,489 (7,161 video, 304 text, 24 image), all unique |
+| With postcode/region targeting | 7,399 |
+| With age targeting | 6,037 |
+| Run time | 22.7 s |
+| Peak memory | 94.5 MB (working set, Windows) |
+| Data scanned | 2.32 GB, within BigQuery's free tier |
+
+The window covered the end of the Victorian state election campaign: the top advertisers were the Australian Labor Party (Victorian Branch) with 5,171 ads, the Liberal Party (Victorian Division) with 1,013 and the Victorian Greens with 477.
+
+**RPC enumeration, live run on 1 Dec 2026** (AU, political, `--delay 0.5`):
 
 | `--days` | Pages fetched | Ads in window | Duplicates | Sorted newest-first | Time |
 |---|---|---|---|---|---|
 | 3 | 3 | 248 | 0 | yes | 3 s |
 | 7 | 36 | 3,523 | 0 | yes | 32 s |
 
-AU political ad volume was very high at that time, more than ten times the May 2026 level. After about 40 pages in quick succession, Google started redirecting requests to its CAPTCHA page. The scraper treats that like a 429: it backs off, and if the block persists it fails clearly instead of returning an empty result. It never tries to solve the CAPTCHA. For large windows, use a bigger `--delay` and split the work across `--since` runs.
+AU political ad volume was very high at that time, more than ten times the May 2026 level. After about 40 pages in quick succession, Google started redirecting requests to its CAPTCHA page, and a day later it still answered the very first request with a CAPTCHA. The scraper treats that like a 429: it backs off, and if the block persists it fails clearly instead of returning an empty result. It never tries to solve or get around the CAPTCHA. That is why the BigQuery source exists: for large windows it gives the same ads from Google's official dataset.
 
 **Full pipeline, May 2026** (first page of 100 ads, from an earlier version):
 
@@ -146,7 +186,7 @@ AU political ad volume was very high at that time, more than ten times the May 2
 | Run time | about 5.5 min with `--delay 0.5` (about 3–4 requests per ad) |
 | Peak memory | about 55 MB RSS |
 
-At about 3.3 s per ad, 200–400 ads take roughly 11–22 minutes at `--delay 0.5`. Ad details are fetched sequentially on purpose to respect `--delay`, while transcripts run in parallel.
+That version fetched ad details one at a time, about 3.3 s per ad. The current pipeline overlaps the detail, geo and `content.js` requests of several ads (`--workers`), so the time per ad drops while each host still sees at most one request per `--delay`.
 
 ### Failed ads
 
@@ -173,11 +213,14 @@ Python 3.8+ and `pip install .`. That's all: no browser, no display, no X11, no 
 ```
 adscraper/
   constants.py   endpoints, region codes, code tables
-  rpc.py         POST helper with retry/backoff
+  rpc.py         POST helper with retry/backoff and CAPTCHA detection
+  ratelimit.py   per-host request pacing with shared back-off
   parsing.py     pure functions: raw RPC response -> output fields
   youtube.py     video ID recovery + transcripts
   output.py      streaming JSON writer, --since loader
-  pipeline.py    orchestration
+  pipeline.py    orchestration of the RPC source (worker pool)
+  bigquery.py    BigQuery source mapped onto the same output fields
+  logging_setup.py  JSON logs, one line per outbound request
   cli.py         argument parsing
 tests/           unit tests + end-to-end tests against a mocked API
 ```
@@ -201,3 +244,7 @@ ruff check .
 ## Disclaimer
 
 This is a research and learning project. It uses undocumented endpoints of a public transparency site, which may change without notice. Keep request rates low, respect Google's and YouTube's terms of service, and use the data responsibly.
+
+## License
+
+Code: [MIT](LICENSE). The ad data belongs to Google and the advertisers; it is published by Google as public transparency information.
