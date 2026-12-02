@@ -206,7 +206,7 @@ Every outbound request (Ads Transparency RPC, `content.js`, and the YouTube tran
 
 ### Running on a headless VPS
 
-Python 3.8+ and `pip install .`. That's all: no browser, no display, no X11, no system packages.
+Python 3.10+ and `pip install .`. That's all: no browser, no display, no X11, no system packages.
 
 ## Project structure
 
