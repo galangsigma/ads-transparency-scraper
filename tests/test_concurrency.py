@@ -16,19 +16,26 @@ NOW = int(time.time())
 
 def test_rate_limiter_spaces_requests_across_tasks():
     starts = []
+    interval = 0.05
 
     async def go():
-        limiter = RateLimiter(0.05)
+        limiter = RateLimiter(interval)
 
         async def request():
             await limiter.wait()
             starts.append(time.monotonic())
 
+        t0 = time.monotonic()
         await asyncio.gather(*(request() for _ in range(5)))
+        return t0
 
-    asyncio.run(go())
-    gaps = [b - a for a, b in zip(starts, starts[1:])]
-    assert all(gap >= 0.045 for gap in gaps), gaps
+    t0 = asyncio.run(go())
+    # The limiter fixes each slot at t0 + i * interval. Compare against the slot
+    # rather than the gap to the previous start: one task waking a few ms late
+    # (Windows timer resolution is ~15 ms) shrinks the next gap without any
+    # request actually going out early.
+    for i, start in enumerate(sorted(starts)):
+        assert start - t0 >= i * interval - 0.016, (i, start - t0)
 
 
 def test_rate_limiter_penalty_delays_everyone():
